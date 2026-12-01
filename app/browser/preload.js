@@ -17,6 +17,16 @@ try {
   console.error("[WEBAUTHN] Could not hide WebAuthn from the page", { errClass: err?.name });
 }
 
+// Fork: must run before Teams' scripts construct an IdleDetector, so the page
+// only ever sees a detector that reports active (see idleDetectorShim.js).
+try {
+  if (require("./tools/idleDetectorShim").installAlwaysActiveIdleDetector()) {
+    console.info("[IDLE] IdleDetector replaced with always-active shim");
+  }
+} catch (err) {
+  console.error("[IDLE] Could not install IdleDetector shim", { errClass: err?.name });
+}
+
 // #2677: Electron removed the non-standard `File.path` from dropped files, so
 // Teams (which uploads by native path) rejects them as "File is missing data".
 // Restore it via webUtils.getPathForFile before Teams's drop handler reads it,

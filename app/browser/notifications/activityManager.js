@@ -48,13 +48,12 @@ class ActivityManager {
     return timeOut;
   }
 
-  keepStatusAvailableWhenScreenLocked(state) {
-    if (state.system === "active" || state.system === "locked") {
-      activityHub.setMachineState(1);
-      return this.config.appIdleTimeoutCheckInterval * 1000;
-    }
-    activityHub.setMachineState(2);
-    return this.config.appActiveCheckInterval * 1000;
+  // Fork: with setAwayOnIdle off (the default) never report idle, so a
+  // missing config means "always available" rather than Away after
+  // idleDetection.timeout. Upstream reported idle here when unlocked.
+  keepStatusAvailableWhenScreenLocked() {
+    activityHub.setMachineState(1);
+    return this.config.appIdleTimeoutCheckInterval * 1000;
   }
 }
 

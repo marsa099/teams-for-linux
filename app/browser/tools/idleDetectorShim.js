@@ -2,13 +2,13 @@
 
 // app/browser/tools/idleDetectorShim.js
 //
-// Fork-only. Electron 45 (Chromium 156) is the first build that can read
-// desktop idleness on niri (ext_idle_notifier_v1), so the Teams web app's own
-// Idle Detection API usage started marking the user Away after ~5 minutes.
-// Older builds exposed a granted IdleDetector that never left "active"; this
-// restores that by replacing the API with one that always reports
-// active/unlocked. Teams for Linux's own idleDetection.* path (powerMonitor)
-// is unaffected.
+// Fork-only, defensive. Electron 45 (Chromium 156) is the first build that can
+// read desktop idleness on niri (ext_idle_notifier_v1). The Teams web app only
+// uses IdleDetector when its own `web.trackMachineActivity` preference is on
+// (off by default; verified 2026-12-01), and then a locked screen marks the
+// user Away even while Teams for Linux reports activity. This shim keeps that
+// path at active/unlocked, matching what older Electron builds exposed on niri.
+// Teams for Linux's own idleDetection.* path (powerMonitor) is unaffected.
 
 const MIN_THRESHOLD_MS = 60000;
 

@@ -8,6 +8,7 @@ import {
   getContentViewChildBounds,
   invokeHandler,
   APP_PAGE_URL,
+  TEAMS_PAGE_URL,
   closeAndCleanup,
   PROFILE_IPC_CHANNELS,
   SWITCHER_EVENT_CHANNELS,
@@ -234,16 +235,16 @@ test('switching to a profile view fills the window and keeps the pill topmost', 
 // the real pipeline — set-badge-count from that profile's view → aggregator →
 // ProfileViewManager → profile-switcher-unread → pill DOM.
 function setBackgroundBadge(electronApp, count) {
-  return electronApp.evaluate(async ({ BrowserWindow, ipcMain }, count) => {
+  return electronApp.evaluate(async ({ BrowserWindow, ipcMain }, { count, senderUrl }) => {
     const win = BrowserWindow.getAllWindows().find(
       (w) => w.contentView.children.length === 3
     );
     const background = win?.contentView.children.find((c) => !c.getVisible());
     const handler = ipcMain._invokeHandlers?.get?.('set-badge-count');
     if (!background || !handler) return { error: 'missing view or handler' };
-    await handler({ sender: background.webContents }, count);
+    await handler({ sender: background.webContents, senderFrame: { url: senderUrl } }, count);
     return { ok: true };
-  }, count);
+  }, { count, senderUrl: TEAMS_PAGE_URL });
 }
 
 function readPill(electronApp) {
@@ -537,14 +538,63 @@ test('a notification click switches to the profile that raised it', async () => 
     expect(await activeId()).toBe(notAProfileA);
 
     // A user click, as the preload reports it, switches to profile A.
-    await ctx.electronApp.evaluate(({ BrowserWindow, ipcMain }) => {
+    await ctx.electronApp.evaluate(({ BrowserWindow, ipcMain }, senderUrl) => {
       const win = BrowserWindow.getAllWindows().find(
         (w) => w.contentView.children.length === 3
       );
       const background = win.contentView.children.find((c) => !c.getVisible());
-      ipcMain.emit('notification-web-clicked', { sender: background.webContents });
-    });
+      ipcMain.emit('notification-web-clicked', {
+        sender: background.webContents,
+        senderFrame: { url: senderUrl },
+      });
+    }, TEAMS_PAGE_URL);
     await expect.poll(activeId).toBe(a.result.id);
+  } finally {
+    await closeAndCleanup(ctx);
+  }
+});
+
+// A link from outside the app (a second instance: the msteams: handler or a
+// browser redirector) opens in the ACTIVE profile's view, not on the root
+// window behind it (Profile 0).
+test('a second-instance link navigates the active profile view, not the root window', async () => {
+  const { ctx } = await startWithTwoProfiles('teams-e2e-deeplink-');
+
+  try {
+    const link = 'https://teams.microsoft.com/l/chat/0/0?users=e2e@example.invalid';
+    // Record every main-frame navigation start per surface, then emit the
+    // event Electron raises when a second copy of the app is launched.
+    const result = await ctx.electronApp.evaluate(async ({ app, BrowserWindow }, link) => {
+      const win = BrowserWindow.getAllWindows().find(
+        (w) => w.contentView.children.length === 3
+      );
+      const active = win.contentView.children.find((c) => c.getVisible() && c !== win.contentView.children.at(-1));
+      const surfaces = {
+        root: win.webContents,
+        active: active.webContents,
+        background: win.contentView.children[0].webContents,
+      };
+      const started = { root: [], active: [], background: [] };
+      for (const [name, wc] of Object.entries(surfaces)) {
+        wc.on('did-start-navigation', (details) => {
+          if (details.isMainFrame) started[name].push(details.url);
+        });
+      }
+      globalThis.__deepLinkStarted = started;
+      app.emit('second-instance', { preventDefault() {} }, ['teams-for-linux', link], process.cwd());
+      return { activeIsBackground: surfaces.active === surfaces.background };
+    }, link);
+    expect(result.activeIsBackground).toBe(false);
+
+    await expect
+      .poll(
+        () => ctx.electronApp.evaluate(() => globalThis.__deepLinkStarted.active),
+        { timeout: 15000 }
+      )
+      .toContain(link);
+    const started = await ctx.electronApp.evaluate(() => globalThis.__deepLinkStarted);
+    expect(started.root.filter((url) => url.includes('/l/chat/'))).toEqual([]);
+    expect(started.background.filter((url) => url.includes('/l/chat/'))).toEqual([]);
   } finally {
     await closeAndCleanup(ctx);
   }

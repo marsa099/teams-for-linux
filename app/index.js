@@ -14,13 +14,16 @@ const CustomBackground = require("./customBackground");
 const CustomStickers = require("./customStickers");
 const { MQTTClient } = require("./mqtt");
 const MQTTMediaStatusService = require("./mqtt/mediaStatusService");
+const { createCalendarCommandHandler } = require("./mqtt/calendarCommand");
 const HomeAssistantDiscovery = require("./mqtt/homeAssistantDiscovery");
 const GraphApiClient = require("./graphApi");
 const { registerGraphApiHandlers } = require("./graphApi/ipcHandlers");
 const { allowedChannels } = require("./security/ipcValidator");
 const { installIpcSecurity } = require("./security/ipcSecurity");
 const { installWebviewGuard } = require("./security/webviewGuard");
+const quitGuard = require("./utils/quitGuard");
 const { installPermissionHandlers } = require("./security/permissions");
+const { createTrustedPageCheck } = require("./security/trustedPages");
 const { sanitize: sanitizePii } = require("./utils/logSanitizer");
 const { isPreLoginAuthNoise, parseChunkLoadFailure, formatChunkLoadWarning } = require("./utils/rendererErrors");
 const { register: registerGlobalShortcuts, sendKeyboardEventToWindow } = require("./globalShortcuts");
@@ -181,6 +184,28 @@ const partitionsManager = new PartitionsManager(appConfig.settingsStore);
 // keeping the renderer surface byte-identical with the flag off.
 const profilesManager = new ProfilesManager(appConfig.settingsStore);
 
+// https profile URLs, trusted alongside config.url by the permission handlers,
+// the IPC sender check and the navigation guard. Cached because electron-store
+// re-reads its JSON on every access and permission checks are frequent; profile
+// events invalidate it.
+let profileUrlCache = null;
+const invalidateProfileUrls = () => {
+  profileUrlCache = null;
+};
+profilesManager.on("add", invalidateProfileUrls);
+profilesManager.on("update", invalidateProfileUrls);
+profilesManager.on("remove", invalidateProfileUrls);
+// The same parsed-protocol check ProfilesManager applies when it stores a URL,
+// so every profile URL it accepts (an upper-case scheme included) is trusted.
+const getProfileUrls = () => {
+  profileUrlCache ??= profilesManager
+    .list()
+    .map((p) => p.url)
+    .filter((url) => ProfilesManager.isHttpsUrl(url));
+  return profileUrlCache;
+};
+const isTrustedPage = createTrustedPageCheck(() => [config.url, ...getProfileUrls()]);
+
 // Per-profile WebContentsView lifecycle. Only constructed when the
 // multi-account flag is on; the manager is wired to the main window
 // after `mainAppWindow.onAppReady` resolves.
@@ -229,7 +254,7 @@ if (os.platform() === "linux") {
 const downloadManager = new DownloadManager(config, mainAppWindow, jobEmitter, launcherEmitter);
 
 if (isMac) {
-  requestMediaAccess();
+  void requestMediaAccess();
 }
 
 for (const protocolClient of PROTOCOL_SCHEMES) {
@@ -264,9 +289,13 @@ if (gotTheLock) {
   // IPC call is validated against the allowlist in app/security/ipcValidator.js.
   // The wrapping also covers removal, so listeners registered per short-lived
   // window can actually be taken off again. See app/security/ipcSecurity.js.
-  installIpcSecurity(ipcMain);
+  // Channels outside the pinned and any-sender lists answer only the app's own
+  // pages and trusted web pages (the configured and profile URLs included).
+  installIpcSecurity(ipcMain, console, isTrustedPage);
   // Refuse every <webview> attach (GHSA-6xpg-fhf9-chcr). See app/security/webviewGuard.js.
   installWebviewGuard(app);
+  // Let Teams pages unload once quitting, so an active call cannot block Quit.
+  quitGuard.install(app);
 
   // Restart application when configuration file changes
   ipcMain.on("config-file-changed", restartApp);
@@ -399,6 +428,7 @@ if (gotTheLock) {
 }
 
 function restartApp() {
+  quitGuard.markQuitting();
   console.info("Restarting app...");
   app.relaunch();
   app.exit();
@@ -455,11 +485,13 @@ function toFiniteNumber(value, fallback = 0) {
 // A gone renderer (the Teams PWA) is usually unrecoverable — continuing
 // leaves a blank or unresponsive window, so quit for a clean restart.
 function onRenderProcessGone(event, webContents, details) {
+  quitGuard.markQuitting();
   console.error(`render-process-gone ${JSON.stringify(details)}`);
   app.quit();
 }
 
 function onAppTerminated() {
+  quitGuard.markQuitting();
   app.quit();
 }
 
@@ -495,37 +527,12 @@ function initializeMqtt() {
     microphoneControlState = state;
   });
 
-  async function handleGetCalendarCommand({ startDate, endDate }) {
-    if (!startDate || !endDate) {
-      console.error('[MQTT] get-calendar requires startDate and endDate');
-      return;
-    }
-
-    if (Number.isNaN(Date.parse(startDate)) || Number.isNaN(Date.parse(endDate))) {
-      console.error('[MQTT] get-calendar requires startDate and endDate in valid ISO 8601 format');
-      return;
-    }
-
-    if (!graphApiClient) {
-      console.error('[MQTT] get-calendar failed: Graph API client not initialized');
-      return;
-    }
-
-    console.info(`[MQTT] Fetching calendar events from ${startDate} to ${endDate}`);
-
-    try {
-      const result = await graphApiClient.getCalendarView(startDate, endDate);
-
-      if (result.success) {
-        await mqttClient.publishToTopic('calendar', result);
-        console.info('[MQTT] Calendar data published to teams/calendar topic');
-      } else {
-        console.error('[MQTT] Failed to get calendar:', result.error);
-      }
-    } catch (error) {
-      console.error('[MQTT] Error fetching calendar:', error);
-    }
-  }
+  // The Graph client is created after MQTT starts, so it is looked up per command.
+  const handleGetCalendarCommand = createCalendarCommandHandler({
+    getGraphApiClient: () => graphApiClient,
+    mqttClient,
+    config,
+  });
 
   async function handleMqttCommand(command) {
     const { action } = command;
@@ -750,7 +757,6 @@ async function handleAppReady() {
     loadMenuToggleSettings();
 
     const customBackground = new CustomBackground(app, config);
-    customBackground.initialize();
 
     const customStickers = new CustomStickers(app, config);
     customStickers.initialize();
@@ -770,24 +776,9 @@ async function handleAppReady() {
     // Device permissions only for Teams, sign-in and the app's own pages
     // (GHSA-58j7-22f8-6xqp). Same timing as above, so profile partitions are
     // caught by the session-created listener.
-    // Cached because electron-store re-reads its JSON on every access and
-    // permission checks are frequent; profile events invalidate it.
-    let profileUrlCache = null;
-    const invalidateProfileUrls = () => {
-      profileUrlCache = null;
-    };
-    profilesManager.on("add", invalidateProfileUrls);
-    profilesManager.on("update", invalidateProfileUrls);
-    profilesManager.on("remove", invalidateProfileUrls);
-    installPermissionHandlers(config, app, session.defaultSession, () => {
-      profileUrlCache ??= profilesManager
-        .list()
-        .map((p) => p.url)
-        .filter((url) => typeof url === "string" && url.startsWith("https://"));
-      return profileUrlCache;
-    });
+    installPermissionHandlers(config, app, session.defaultSession, getProfileUrls);
 
-    await mainAppWindow.onAppReady(appConfig, customBackground, screenSharingService, profilesManager);
+    await mainAppWindow.onAppReady(appConfig, customBackground, screenSharingService, profilesManager, isTrustedPage);
 
     // Flatpak only: record the background permission with the desktop portal
     // and set the Background Apps status line (issue #2815). No-op elsewhere.
@@ -806,8 +797,17 @@ async function handleAppReady() {
           mainAppWindow.bindDisplayMediaHandler,
           mainAppWindow.bindWindowOpenHandler,
           mainAppWindow.injectScreenSharingLogic,
-          mainAppWindow.setTitleOverride
+          mainAppWindow.setTitleOverride,
+          undefined, // the default ConnectionManager for launch links
+          mainAppWindow.bindNavigationGuard
         );
+        // A link the app was launched with belongs to the active profile:
+        // hand it over as that view's first load (before initialize creates
+        // the views), and aim external links and Join Meeting at the active
+        // profile from here on.
+        const coldStartLink = mainAppWindow.takeColdStartLink();
+        if (coldStartLink) profileViewManager.setLaunchUrl(coldStartLink);
+        mainAppWindow.setDeepLinkTarget(getControlWebContents);
         profileViewManager.initialize();
         const {
           registerProfileNotificationFlags,
@@ -826,6 +826,9 @@ async function handleAppReady() {
           viewManager: profileViewManager,
           profilesManager,
         });
+        mainAppWindow.setDeepLinkActivator(activateProfile);
+        mainAppWindow.setDeepLinkTargetedHook((wc) => profileViewManager.noteDeepLink(wc));
+        mainAppWindow.setDeepLinkUrlResolver((wc) => profileViewManager.getStartUrl(wc));
         notificationService.setProfileActivator(activateProfile);
         customNotificationManager.setProfileActivator(activateProfile);
         registerWebNotificationClick({ ipcMain, activate: activateProfile });
@@ -835,6 +838,9 @@ async function handleAppReady() {
         console.warn(
           "[ProfileViewManager] main window unavailable after onAppReady; multi-account features disabled for this session"
         );
+        // No view will ever take a held link or install the deep-link target;
+        // stop holding so later links go to the root window.
+        mainAppWindow.releaseStartupHold();
       }
     }
 

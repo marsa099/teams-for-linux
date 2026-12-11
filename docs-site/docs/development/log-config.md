@@ -24,7 +24,7 @@ The JSON object provided for electron-log must follow the configuration options 
 
 ### Default Configuration
 
-The default configuration sets the console logging level to `info` and disables file logging:
+The default configuration sets the console logging level to `info` and disables file and IPC logging:
 
 ```json
 {
@@ -35,15 +35,20 @@ The default configuration sets the console logging level to `info` and disables 
       },
       "file": {
         "level": false
+      },
+      "ipc": {
+        "level": false
       }
     }
   }
 }
 ```
 
+The IPC transport (which forwards main-process logs to renderer DevTools) is disabled by default even in unpackaged and `npm start` development runs. To re-enable it, set `"ipc": { "level": "debug" }` in `config.json` or pass `--logConfig.transports.ipc.level=debug`.
+
 ### Minimal Configuration
 
-Simply provide an empty object to use the default electron-log settings:
+Simply provide an empty object to use the application's default logging settings:
 
 ```json
 {
@@ -99,7 +104,7 @@ You can also configure logging via command line arguments:
 
 ```bash
 # Enable debug logging
-teams-for-linux --logConfig='{"transports":{"console":{"level":"debug"}}}'
+teams-for-linux --logConfig.transports.console.level=debug
 
 # Disable all logging
 teams-for-linux --logConfig=false
@@ -149,7 +154,7 @@ When using file transport, you can configure:
 To diagnose logging issues, temporarily enable debug mode:
 
 ```bash
-teams-for-linux --logConfig='{"transports":{"console":{"level":"debug"}}}'
+teams-for-linux --logConfig.transports.console.level=debug
 ```
 
 ## Limitations

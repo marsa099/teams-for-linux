@@ -22,6 +22,7 @@ const INTERFACE = {
     ToggleHandRaise: ["", "b"],
     LeaveCall: ["", "b"],
     SetStatus: ["s", "b"],
+    ResetStatus: ["", "b"],
     GetState: ["", "s"],
   },
   signals: {
@@ -130,6 +131,7 @@ class DBusControlService {
             ToggleHandRaise: () => this.dispatch(bus, "toggleHandRaise"),
             LeaveCall: () => this.dispatch(bus, "leaveCall"),
             SetStatus: (status) => this.dispatch(bus, "setStatus", status),
+            ResetStatus: () => this.dispatch(bus, "resetStatus"),
             GetState: () => this.getState(bus),
           }));
           bus.exportInterface(implementation, OBJECT_PATH, INTERFACE);
@@ -242,5 +244,12 @@ class DBusControlService {
     }
   }
 }
+
+// Exposed so a unit test can pin the interface to the automation contract
+// (app/control/contract.js); nothing in the app reads these.
+DBusControlService.DEFAULT_BUS_NAME = DEFAULT_BUS_NAME;
+DBusControlService.OBJECT_PATH = OBJECT_PATH;
+DBusControlService.INTERFACE = INTERFACE;
+DBusControlService.STATE_SIGNALS = STATE_SIGNALS;
 
 module.exports = DBusControlService;

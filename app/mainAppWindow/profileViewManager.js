@@ -3,13 +3,19 @@ const path = require("node:path");
 const SenderProfileMap = require("./senderProfileMap");
 const { reloadIfSignedOut } = require("./signOutReload");
 const { isHttpsUrl } = require("../profilesManager");
+const ConnectionManager = require("../connectionManager");
 const { keepMsalEncryptionCookiePersistent } = require("./msalCookiePersistence");
 const { blockUrlPreviews } = require("./urlPreviewBlock");
 const webauthnBackend = require("../webauthn/backendStatus");
+const { isTeamsHost } = require("../helpers/teamsHosts");
 const {
   isDocumentPictureInPictureRequest,
   lockDocumentPictureInPictureWindow,
 } = require("./documentPictureInPicture");
+const {
+  isInAppSignInUrl,
+  lockInAppSignInWindow,
+} = require("./openerWebPreferences");
 
 const LEGACY_PARTITION = "persist:teams-4-linux";
 
@@ -29,14 +35,11 @@ const SWITCHER_PILL_SIZE = 56;
 // deliberately exclude `login.microsoftonline.com` and other pre-auth
 // URLs so navigating to the login page (which sets its own cookies on
 // the partition) does not falsely trigger bootstrap.
-const TEAMS_HOST_RE =
-  /(^|\.)teams\.(microsoft\.com|live\.com|cloud\.microsoft)$/;
-
 function isTeamsNavigationUrl(url) {
   if (!url || typeof url !== "string") return false;
   try {
     const { protocol, hostname } = new URL(url);
-    return protocol === "https:" && TEAMS_HOST_RE.test(hostname);
+    return protocol === "https:" && isTeamsHost(hostname);
   } catch {
     return false;
   }
@@ -92,6 +95,7 @@ class ProfileViewManager {
   #config;
   #bindDisplayMediaHandler;
   #bindWindowOpenHandler;
+  #bindNavigationGuard;
   #onViewDidFinishLoad;
   #setTitleOverride;
   #views = new Map();
@@ -109,9 +113,16 @@ class ProfileViewManager {
   #descendants = new Map();
   #handlers = null;
   #resizeHandler = null;
+  // Held so dispose() (which runs on `closed`) can detach without touching the
+  // destroyed window's `contentView` accessor.
+  #boundsSource = null;
   #focusHandler = null;
   #navigationHandler = null;
   #bootstrapInFlight = false;
+  #launchUrl = null;
+  #createConnectionManager;
+  // webContents id -> how many deep links have targeted that view
+  #linkGenerations = new Map();
   #initialized = false;
   // The switcher pill (a single persistent WebContentsView held separately from
   // #views so #hideAllOverlays never detaches it).
@@ -146,6 +157,9 @@ class ProfileViewManager {
    *   Sets the window title from the active profile view's page title, or
    *   hands it back to the root window (Profile 0) with null. Electron only
    *   mirrors the root webContents' title onto the window (#3068).
+   * @param {(webContents: Electron.WebContents) => void} [bindNavigationGuard]
+   *   Watches each profile view's main-frame navigations away from the trusted
+   *   sites, as for the root window (security/navigationGuard.js).
    */
   constructor(
     window,
@@ -154,8 +168,11 @@ class ProfileViewManager {
     bindDisplayMediaHandler,
     bindWindowOpenHandler = () => {},
     onViewDidFinishLoad = () => {},
-    setTitleOverride = () => {}
+    setTitleOverride = () => {},
+    createConnectionManager = () => new ConnectionManager(),
+    bindNavigationGuard = () => {}
   ) {
+    this.#bindNavigationGuard = bindNavigationGuard;
     this.#window = window;
     this.#profilesManager = profilesManager;
     this.#config = config;
@@ -163,6 +180,7 @@ class ProfileViewManager {
     this.#bindWindowOpenHandler = bindWindowOpenHandler;
     this.#onViewDidFinishLoad = onViewDidFinishLoad;
     this.#setTitleOverride = setTitleOverride;
+    this.#createConnectionManager = createConnectionManager;
     this.#registry = new SenderProfileMap(profilesManager);
   }
 
@@ -199,6 +217,13 @@ class ProfileViewManager {
 
     this.#resizeHandler = () => this.#applyBoundsToAll();
     this.#window.on("resize", this.#resizeHandler);
+
+    // Maximize/restore/fullscreen change the content size without a `resize`
+    // the views reliably act on under X11 (#2947), and the window-state events
+    // themselves still report the old content size. The contentView's
+    // `bounds-changed` fires once the new size is in effect.
+    this.#boundsSource = this.#window.contentView;
+    this.#boundsSource.on("bounds-changed", this.#resizeHandler);
 
     // When the window regains focus (e.g. after a keyboard layout switch on
     // X11), keyboard focus otherwise falls back to the root webContents,
@@ -281,6 +306,8 @@ class ProfileViewManager {
     // From here on, every #showActive re-raises it (adding a profile view
     // would otherwise paint over it).
     this.#createChromeView();
+    // Whatever the active profile's view did not take is stale now.
+    this.#launchUrl = null;
   }
 
   /** Return the live WebContents for the currently selected Teams profile. */
@@ -385,6 +412,8 @@ class ProfileViewManager {
     }
     if (this.#resizeHandler) {
       this.#window.removeListener("resize", this.#resizeHandler);
+      this.#boundsSource.removeListener("bounds-changed", this.#resizeHandler);
+      this.#boundsSource = null;
       this.#resizeHandler = null;
     }
     if (this.#focusHandler) {
@@ -547,6 +576,7 @@ class ProfileViewManager {
     this.#bindWindowOpenHandler(view.webContents, view.webContents, () =>
       this.#activate(profileId)
     );
+    this.#bindNavigationGuard(view.webContents);
     // The root window injects the screen-sharing script on every
     // did-finish-load of its own webContents; profile views need the same,
     // or a share from a second profile runs with Teams' raw constraints
@@ -611,10 +641,11 @@ class ProfileViewManager {
         }
       }
     });
-    // Attribute anything this view spawns to its profile. A popup genuinely
-    // shares the view's partition and preload (window.open inherits them from
-    // the opener); a <webview> guest has its own, but it lives inside this
-    // profile's surface, so its IPC still belongs to this profile.
+    // Attribute anything this view spawns to its profile. A popup shares the
+    // view's partition but not its preload: Electron 45 gives it none, with a
+    // sandbox and context isolation (ADR-035); a <webview> guest has its own,
+    // but it lives inside this profile's surface, so its IPC still belongs to
+    // this profile.
     this.#watchDescendants(view.webContents, {
       profileId,
       loadTarget: view.webContents,
@@ -642,9 +673,106 @@ class ProfileViewManager {
       }
     });
 
-    view.webContents.loadURL(this.#urlFor(profile), {
-      userAgent: this.#config.chromeUserAgent,
+    const launchUrl = this.#takeLaunchUrl(profile);
+    if (launchUrl) {
+      this.#loadLaunchLink(view.webContents, launchUrl);
+    } else {
+      void this.#loadFirstPage(view.webContents, this.#urlFor(profile));
+    }
+  }
+
+  // A launch link used to go through the root window's ConnectionManager,
+  // which waits for the network, tolerates the launcher's ERR_ABORTED redirect
+  // and retries a real failure when the network returns (resume, did-fail-load).
+  // The view takes the same path, one manager per view (started once, so
+  // retries never stack), stopped when the view is destroyed. The manager only
+  // needs a window-like shell around the view's webContents.
+  #loadLaunchLink(webContents, url) {
+    const connection = this.#createConnectionManager();
+    const { id } = webContents;
+    const handedOver = this.#linkGenerations.get(id) ?? 0;
+    webContents.once("destroyed", () => {
+      connection.cleanup();
+      this.#linkGenerations.delete(id);
     });
+    connection.start(url, {
+      // A newer link that opened in this view while the manager waited for the
+      // network must not be undone by this older one.
+      isStale: () => (this.#linkGenerations.get(id) ?? 0) !== handedOver,
+      window: {
+        webContents,
+        isDestroyed: () => webContents.isDestroyed(),
+        setTitle: () => {},
+        reload: () => webContents.reload(),
+        loadURL: (target, options) => webContents.loadURL(target, options),
+      },
+      config: this.#config,
+    });
+  }
+
+  // Fire-and-forget first load of an ordinary profile page. Teams' launcher
+  // page redirects in the page, which can reject loadURL with ERR_ABORTED, the
+  // navigation guard can cancel a navigation (ERR_FAILED), and the process-wide unhandledRejection handler exits on anything it cannot
+  // classify. So the failure is handled here: only the error code is logged,
+  // never the error or the URL. No retry: a profile's start page is reloaded by
+  // the user or by the sign-in flow, unlike a launch link, which is spent.
+  async #loadFirstPage(webContents, url) {
+    try {
+      await webContents.loadURL(url, { userAgent: this.#config.chromeUserAgent });
+    } catch (error) {
+      console.debug("[ProfileViewManager] First load interrupted", {
+        code: error?.code ?? error?.errno,
+      });
+    }
+  }
+
+  /**
+   * Holds a launch link for the active profile's first load, so an app
+   * started with a link opens it in that profile rather than on the root
+   * window behind it. Must be called before `initialize()`; the link is
+   * spent by the active profile's view, or dropped when `initialize()` ends.
+   *
+   * @param {string} url - An https URL
+   */
+  setLaunchUrl(url) {
+    this.#launchUrl = isHttpsUrl(url) ? url : null;
+  }
+
+  // The launch link, when this is the active profile's view and one is
+  // waiting (spent here). Never logged: it carries the target.
+  #takeLaunchUrl(profile) {
+    const launchUrl = this.#launchUrl;
+    if (launchUrl && this.#profilesManager.getActive()?.id === profile.id) {
+      this.#launchUrl = null;
+      return launchUrl;
+    }
+    return null;
+  }
+
+  /**
+   * Records that a deep link now targets `webContents`, so a launch link still
+   * waiting for the network in that view is older than it and is dropped.
+   *
+   * @param {Electron.WebContents} webContents
+   */
+  noteDeepLink(webContents) {
+    const id = webContents?.id;
+    if (typeof id !== "number") return;
+    this.#linkGenerations.set(id, (this.#linkGenerations.get(id) ?? 0) + 1);
+  }
+
+  /**
+   * The Teams URL a webContents' profile is configured with: its own stored
+   * https `url`, else the global one. The root window is always the global one.
+   *
+   * @param {Electron.WebContents} webContents
+   * @returns {string}
+   */
+  getStartUrl(webContents) {
+    if (webContents === this.#window?.webContents) return this.#config.url;
+    const profileId = this.resolveProfileId(webContents);
+    const profile = this.#profilesManager.list().find((p) => p.id === profileId);
+    return profile ? this.#urlFor(profile) : this.#config.url;
   }
 
   // A URL saved before https was enforced would otherwise load with the full
@@ -714,6 +842,13 @@ class ProfileViewManager {
     // it gets the lock instead of the profile policy (which allows any URL).
     if (isDocumentPictureInPictureRequest(details, this.#config)) {
       lockDocumentPictureInPictureWindow(webContents);
+      return;
+    }
+    // Likewise the unsandboxed in-app sign-in popup must stay on its sign-in
+    // hosts and open nothing. Only the root window's Ctrl+click links create
+    // one; profile views keep Electron's default popups.
+    if (owner.root && isInAppSignInUrl(details?.url)) {
+      lockInAppSignInWindow(webContents);
       return;
     }
     this.#bindWindowOpenHandler(webContents, owner.loadTarget, owner.activate);

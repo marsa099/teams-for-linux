@@ -330,6 +330,8 @@ missing or show the wrong status.
 | `idleDetection.checkInterval.detectActive` | `number` | `2` | Poll interval in seconds while idle, to check if the system is active again |
 | `appActiveCheckInterval` | `number` | `2` | Deprecated, use `idleDetection.checkInterval.detectActive` |
 
+On GNOME, the app also reads the session idle time from the compositor (Mutter). This covers sessions where the app runs under XWayland and Electron cannot see any idle time, which would otherwise keep you shown as active and hold back Teams notifications on your phone.
+
 #### Force Idle State (Wayland/Hyprland Workaround)
 
 For systems where Electron's `powerMonitor` doesn't work correctly (e.g., Wayland/Hyprland), you can force the idle state using a state file:
@@ -525,6 +527,22 @@ InTune SSO uses a nested `auth.intune` configuration:
 
 Report-only Content Security Policy headers are automatically stripped for all non-Teams domains. This is necessary because Electron's `contextIsolation: false` setting (required for Teams DOM access) erroneously enforces report-only CSP as blocking, which breaks third-party SSO providers like Symantec VIP. No configuration is needed.
 
+#### Okta FastPass and other local sign-in apps
+
+Okta FastPass talks to the Okta Verify app on your machine over `localhost`. Teams for Linux only grants that to Teams and Microsoft sign-in pages, so an Okta sign-in page shows "Okta FastPass requires network permission". List the sign-in origin to allow it.
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `auth.allowLoopbackFor` | `array` | `[]` | Exact https origins allowed to reach apps on this machine over localhost. Grants only that permission, never camera, microphone, notifications or opening other apps. No wildcards, paths or plain http. Restart to apply |
+
+```json
+{
+  "auth": {
+    "allowLoopbackFor": ["https://yourorg.okta.com"]
+  }
+}
+```
+
 #### WebAuthn / FIDO2 Security Keys
 
 Hardware security key authentication (YubiKey, SoloKeys, etc.) for Microsoft Entra ID login. On Linux, Electron's Chromium lacks native WebAuthn hardware support, so this module intercepts `navigator.credentials` calls and routes them to `fido2-tools`. On macOS and Windows, Electron handles WebAuthn natively and this feature is not needed.
@@ -546,6 +564,8 @@ Requires the `fido2-tools` system package: `sudo apt install fido2-tools` (Debia
 | `auth.webauthn.enabled` | `boolean` | `false` | Enable FIDO2 hardware security key support for WebAuthn authentication on Linux |
 | `auth.webauthn.debug` | `boolean` | `false` | Enable verbose WebAuthn diagnostic logging (useful for beta testers troubleshooting key registration) |
 | `auth.webauthn.extraOrigins` | `array` | `[]` | Extra sign-in origins allowed to use hardware keys, in addition to the built-in Microsoft login origins |
+| `auth.webauthn.backend` | `string` | `"fido2"` | `fido2` (USB keys through `fido2-tools`) or `browser` (experimental: a Chrome, Edge, Chromium, Brave or Vivaldi window answers, which reaches a passkey on a phone) |
+| `auth.webauthn.browserPath` | `string` | `""` | Browser for the `browser` backend: an absolute path or a command on `PATH`; empty = the first of Chrome, Edge, Chromium, Brave, Vivaldi found |
 
 Interception is limited to the Microsoft login origins (`https://login.microsoftonline.com`, `https://login.microsoft.com`, `https://login.live.com`). If your tenant is federated and the key prompt is served by your own identity provider, the ceremony is blocked and the log shows `[WEBAUTHN] Blocked request { reason: 'origin-not-allowed' }`, or, when the identity provider runs in an embedded frame, `[WEBAUTHN] Skipped a subframe outside the login allowlist` and no key prompt at all. The log never names the origin, since it identifies your tenant. To find it, sign in at teams.microsoft.com in a regular browser with its developer tools open, and note the scheme and host of the request that loads the page asking for your key (the address bar shows only the outer page when that step is embedded). Add that origin to `auth.webauthn.extraOrigins` and restart:
 
@@ -561,6 +581,26 @@ Interception is limited to the Microsoft login origins (`https://login.microsoft
 ```
 
 Entries are exact `https` origins: scheme, host and, where the identity provider is not on 443, its port (`https://sso.example.com:8443`). Wildcards, paths and `http` entries are ignored, so a subdomain of a listed origin is not covered and has to be listed in its own right.
+
+##### Passkey on a phone (experimental)
+
+Electron on Linux cannot show the QR code that lets a phone answer a passkey request, so a tenant that accepts only passkeys or security keys cannot be signed in to with a phone passkey. With `"backend": "browser"`, the request is handed to a real Chrome, Edge, Chromium, Brave or Vivaldi: a small browser window opens with an empty throwaway profile, shows the browser's own passkey dialog and QR code, and closes once the phone has answered. `fido2-tools` is not needed for this backend. Closing the window cancels. Passkeys are not registered this way; add them in a browser, on your account's Security info page.
+
+```json
+{
+  "auth": {
+    "webauthn": {
+      "enabled": true,
+      "backend": "browser",
+      "browserPath": "microsoft-edge-stable"
+    }
+  }
+}
+```
+
+Leave `browserPath` empty to use the first browser found. The phone needs Bluetooth on both sides, as in a browser sign-in. Nothing is kept between sign-ins, so each one shows a fresh QR code to scan.
+
+Tested with the AppImage. The deb and rpm packages are not sandboxed either, so they behave the same. It is not expected to work in the Snap or Flatpak: the Snap's strict confinement does not let the app start a browser installed on the host, and the Flatpak would need permission to run commands outside its sandbox, which Flathub rarely grants. See the [module README](https://github.com/IsmaelMartinez/teams-for-linux/blob/main/app/webauthn/README.md#browser-backend-phone-passkeys) for how it works.
 
 #### Certificates
 
@@ -759,7 +799,7 @@ Media settings are organized under the `media` configuration object with subgrou
 | `media.camera.resolution.height` | `number` | - | Target height when mode is `"override"` |
 | `media.camera.autoAdjustAspectRatio.enabled` | `boolean` | `false` | Fixes camera video stretching when moving Teams between monitors with different orientations by reapplying proper aspect ratio constraints |
 | `media.video.menuEnabled` | `boolean` | `false` | Enable menu entry for controlling video elements (PiP mode, video controls) |
-| `media.documentPictureInPicture` | `boolean` | `true` | Let the Teams web Call Monitor ([MC1462921](https://mc.merill.net/message/MC1462921)) show its floating call controls in a small always-on-top window, capped at 800×600. Electron's own Document Picture-in-Picture window closes as soon as it opens, so this replaces the API with a popup the app allows. Set to `false` to fall back to Electron's native API, which leaves the Call Monitor broken. Wayland compositors may not keep the window on top |
+| `media.documentPictureInPicture` | `boolean` | `true` | Let the Teams web Call Monitor ([MC1462921](https://mc.merill.net/message/MC1462921)) show its floating call controls in an always-on-top window. Teams can open or resize it to at most 800×600; you can resize or maximize it freely, and it reopens at the size you last chose until the app restarts. Electron's own Document Picture-in-Picture window closes as soon as it opens, so this replaces the API with a popup the app allows. Set to `false` to fall back to Electron's native API, which leaves the Call Monitor broken. Wayland compositors may not keep the window on top |
 | `media.meetingPopOutWindow` | `boolean` | `false` | Fork only. When `false`, hide the Document Picture-in-Picture API so Teams keeps a running meeting's compact view inside the main window when you switch to Chat or Calendar (Teams only pops it out when the API exists). Set to `true` to get the separate pop-out window back; `media.documentPictureInPicture` then applies |
 
 **Example Media Configuration:**
@@ -795,7 +835,7 @@ Media settings are organized under the `media` configuration object with subgrou
 | `isCustomBackgroundEnabled` | `boolean` | `false` | Deprecated, use `customBackground.enabled` |
 | `customBackground.serviceBaseUrl` | `string` | `"http://localhost"` | Base URL of the server which provides custom background images |
 | `customBGServiceBaseUrl` | `string` | `"http://localhost"` | Deprecated, use `customBackground.serviceBaseUrl` |
-| `customBackground.configFetchInterval` | `number` | `0` | Poll interval in seconds to download background service config |
+| `customBackground.configFetchInterval` | `number` | `0` | No longer has any effect, `config.json` is not downloaded any more |
 | `customBGServiceConfigFetchInterval` | `number` | `0` | Deprecated, use `customBackground.configFetchInterval` |
 
 ### Custom Stickers
@@ -822,6 +862,10 @@ A floating sticker panel that lists image files from a local folder and pastes t
 | `msTeamsProtocols` | `object` | `{ v1: "^msteams:/(?:meet/\|l/(?:app\|call\|channel\|chat\|entity\|file\|meet(?:ing\|up-join)\|message\|task\|team)/)", v2: "^msteams://teams\\.(?:microsoft\\.com\|live\\.com\|cloud\\.microsoft)/(?:meet/\|l/(?:app\|call\|channel\|chat\|entity\|file\|meet(?:ing\|up-join)\|message\|task\|team)/)" }` | Regular expressions for Microsoft Teams protocol links (v1 = legacy `msteams:` scheme, v2 = host-based `msteams://` scheme) |
 | `urlHandling.openMeetupJoinInApp` | `boolean` | `true` | Open `urlHandling.meetupJoinRegEx` URLs in the app instead of default browser |
 | `onNewWindowOpenMeetupJoinUrlInApp` | `boolean` | `true` | Deprecated, use `urlHandling.openMeetupJoinInApp` |
+| `urlHandling.navigationLock.enabled` | `boolean` | `false` | Block the Teams window and each profile view from navigating or being redirected to a site outside the trusted ones (Teams, the Microsoft sign-in hosts, your configured and profile URLs, `urlHandling.navigationLock.extraOrigins`, `auth.webauthn.extraOrigins` and the `auth.webLogin.extraHosts` hosts). A dialog names each blocked site. While off, the first navigation to each such site is only noted in the log |
+| `urlHandling.navigationLock.extraOrigins` | `array` | `[]` | Extra sign-in origins the navigation lock lets the window reach, such as a federated identity provider. Exact https origins (`https://sso.example.com`); wildcards, paths and http entries are ignored |
+
+The navigation lock keeps the privileged Teams preload from running on a page you did not choose. If a sign-in site is blocked, the dialog shows its origin: add it to `urlHandling.navigationLock.extraOrigins` in `config.json` and restart.
 
 ### Keyboard Shortcuts
 
@@ -840,6 +884,7 @@ The optional Linux session-bus interface exposes Teams controls and observed pre
 |--------|------|---------|-------------|
 | `dbusControl.enabled` | `boolean` | `false` | Enable the local D-Bus interface |
 | `dbusControl.busName` | `string` | `""` | Service name for this instance. Empty uses the Flatpak app ID or `com.github.IsmaelMartinez.teams_for_linux`. Invalid names disable the service. |
+| `dbusControl.callParticipants` | `boolean` | `false` | Also publish the names of remote call participants and who is speaking (`CallParticipantsChanged`). Names are visible to every process on your session bus. Experimental: it reads Teams call markup, which can change without notice |
 
 For separately launched profiles, set a different `busName` in each profile's `config.json`, such as `com.github.IsmaelMartinez.teams_for_linux.Work` and `com.github.IsmaelMartinez.teams_for_linux.Personal`. The object path and interface remain the same. See the [D-Bus control guide](development/dbus-control.md) for examples, name requirements, and sandbox limitations.
 
@@ -859,6 +904,12 @@ For separately launched profiles, set a different `busName` in each profile's `c
 | `mqtt.homeAssistant.enabled` | `boolean` | `false` | Enable Home Assistant MQTT auto-discovery (publishes discovery configs so HA creates entities automatically) |
 | `mqtt.homeAssistant.discoveryPrefix` | `string` | `"homeassistant"` | MQTT discovery topic prefix used by Home Assistant |
 | `mqtt.homeAssistant.deviceName` | `string` | `"Teams for Linux"` | Device name shown in Home Assistant |
+| `mqtt.mediaTopics` | `object` | see the [MQTT guide](mqtt-integration.md#media-topics) | Custom subtopic names for the call, camera, microphone and screen-sharing topics |
+| `mqtt.incomingCallCaller.enabled` | `boolean` | `false` | Publish the ringing call's caller (name, number, call queue) to the incoming-call/caller topic, and carry it in the D-Bus caller signal. Off by default because it sends callers' personal details to the broker and the session bus |
+| `mqtt.calendarExport.enabled` | `boolean` | `false` | Let the `get-calendar` command publish your calendar events to the broker. Off by default, so `get-calendar` commands are refused until you set it to `true`; also needs `graphApi.enabled` and a command topic |
+| `mqtt.meetingStartDetection.enabled` | `boolean` | `false` | Detect a scheduled meeting starting and publish it as a pulse to the meeting-started topic and the D-Bus meeting-started signal (experimental) |
+| `mqtt.meetingStartDetection.patterns` | `array` | `["meeting started", "started the meeting"]` | Case-insensitive regular expressions for the DOM fallback; the defaults only cover English Teams |
+| `mqtt.meetingStartDetection.resetSeconds` | `number` | `10` | Seconds after which the meeting-started topic resets to false if you never join; joining resets it at once |
 
 **Example MQTT Configuration:**
 ```json
@@ -882,24 +933,7 @@ For separately launched profiles, set a different `busName` in each profile's `c
 }
 ```
 
-**Published Topics:**
-
-When MQTT is enabled, the following topics are automatically published:
-
-| Topic | Payload | Description |
-|-------|---------|-------------|
-| `\{topicPrefix\}/connected` | `"true"` or `"false"` | App connection state (uses MQTT Last Will) |
-| `\{topicPrefix\}/\{statusTopic\}` | JSON object | User presence status (Available, Busy, DND, Away, BRB) |
-| `\{topicPrefix\}/in-call` | `"true"` or `"false"` | Active call state (connected/disconnected). Uses WebRTC fallback for reliable detection even from popup windows. |
-| `\{topicPrefix\}/camera` | `"true"` or `"false"` | Camera on/off state (monitors video sender track via WebRTC, filters out screen-sharing tracks) |
-| `\{topicPrefix\}/microphone` | `"speaking"` \| `"silent"` \| `"muted"` \| `"off"` | Microphone state derived from the WebRTC speaking-indicator. `speaking` = audio is being transmitted, `silent` = mic open but quiet, `muted` = the outgoing audio sender stopped sending or Teams has zeroed the audio signal, `off` = not in a call. Activates when `mqtt.enabled` is true (no separate toggle required). |
-| `\{topicPrefix\}/incoming-call` | `"true"` or `"false"` | Incoming call ringing state. Fires before user accepts. Parity with `incomingCallCommand`. Covers 1:1 ring-type calls, calls from phone numbers, and call-queue calls. |
-| `\{topicPrefix\}/incoming-call/caller` | JSON object | Who is calling while `incoming-call` is `"true"`: `scenario`, and where known `number`, `name`, `queue`, `contact` and `callId`, and a `timestamp` and `clientId`. Published just before `incoming-call` goes `"true"`, and again if Teams fills the details in while ringing. Not retained. Off unless `mqtt.incomingCallCaller.enabled` is `true`. |
-| `\{topicPrefix\}/screen-sharing` | `"true"` or `"false"` | Screen sharing active state |
-
-All topics except `incoming-call/caller` use retained messages, ensuring subscribers receive the last known state immediately upon connecting.
-
-**Connection State:** The `connected` topic uses MQTT Last Will and Testament (LWT). If the app crashes or loses network connectivity, the broker automatically publishes `"false"`, allowing home automation to detect and handle stale state.
+**Published topics:** the generated [automation contract reference](automation-contract-generated.md#topics) lists every topic MQTT publishes, with its payload, retained flag and the option that gates it, and [MQTT Integration](mqtt-integration.md#published-topics) explains them.
 
 > [!NOTE]
 > By default, MQTT operates in **status-only mode** (publishes status to `\{topicPrefix\}/\{statusTopic\}` but doesn't receive commands). To enable **bidirectional mode**, set `commandTopic` to a topic name like `"command"`. Commands will then be received on `\{topicPrefix\}/\{commandTopic\}`. See the **[MQTT Integration Guide](mqtt-integration.md)** for complete documentation, command examples, home automation, and troubleshooting.
@@ -908,7 +942,7 @@ All topics except `incoming-call/caller` use retained messages, ensuring subscri
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `graphApi.enabled` | `boolean` | `false` | Enable Microsoft Graph API integration for calendar and mail access |
+| `graphApi.enabled` | `boolean` | `false` | Enable the Microsoft Graph API integration, used by Quick Chat and by the MQTT `get-calendar` command, which publishes your calendar events to the broker once `mqtt.calendarExport.enabled` is on |
 
 ```json title="Example Configuration"
 {
@@ -985,7 +1019,7 @@ Wayland display server settings are organized under the `wayland` configuration 
 |--------|------|---------|-------------|
 | `development.webDebug` | `boolean` | `false` | Enable debug at start |
 | `webDebug` | `boolean` | `false` | Deprecated, use `development.webDebug` |
-| `logConfig` | `object` | `{ transports: { console: { level: "info" }, file: { level: false } } }` | Electron-log configuration |
+| `logConfig` | `object` | `{ transports: { console: { level: "info" }, file: { level: false }, ipc: { level: false } } }` | Electron-log configuration |
 | `development.watchConfigFile` | `boolean` | `false` | Watch for changes in config file and reload the app |
 | `watchConfigFile` | `boolean` | `false` | Deprecated, use `development.watchConfigFile` |
 
@@ -1292,6 +1326,7 @@ This will execute the following on an incoming call:
 
 > [!NOTE]
 > - Only the property `incomingCallCommand` is necessary, `incomingCallCommandArgs` is completely optional
+> - The caller, subtext and image arguments come from the Teams page, so they never start with a dash and cannot be read by the command as an option
 > - This feature has no connection to the incoming call toast feature. These two features can be used separately
 
 ### Cache Management
@@ -1340,7 +1375,7 @@ The cache management feature automatically cleans cache files when they grow too
 Enable debug logging to monitor cache activities:
 
 ```bash
-teams-for-linux --logConfig='{"level":"debug"}'
+teams-for-linux --logConfig.transports.console.level=debug
 ```
 
 **Option 1: Safe cleanup (won't sign you out)**

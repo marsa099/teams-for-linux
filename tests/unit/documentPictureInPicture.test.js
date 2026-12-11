@@ -77,6 +77,23 @@ describe('documentPictureInPicture browser tool', () => {
     assert.strictEqual(win.documentPictureInPicture.native, true);
   });
 
+  it('hides the API when meetingPopOutWindow is false, whatever documentPictureInPicture says', () => {
+    for (const documentPictureInPicture of [true, false]) {
+      const win = new FakeWindow();
+      tool.init({ ...ENABLED, media: { documentPictureInPicture, meetingPopOutWindow: false } }, win);
+      assert.strictEqual(win.documentPictureInPicture, undefined);
+      // Teams checks `documentPictureInPicture != null` before popping out.
+      assert.strictEqual(win.documentPictureInPicture != null, false);
+    }
+  });
+
+  it('keeps the replacement when meetingPopOutWindow is true', () => {
+    const win = new FakeWindow();
+    tool.init({ ...ENABLED, media: { documentPictureInPicture: true, meetingPopOutWindow: true } }, win);
+    assert.strictEqual(typeof win.documentPictureInPicture?.requestWindow, 'function');
+    assert.notStrictEqual(win.documentPictureInPicture.native, true);
+  });
+
   it('leaves the native API in place without a frame name from the main process', () => {
     const win = new FakeWindow();
     tool.init({ media: { documentPictureInPicture: true } }, win);

@@ -926,9 +926,10 @@ module.exports = {
           macPerformanceMode: true,
           preventDeviceSwitching: false,
           documentPictureInPicture: true,
+          meetingPopOutWindow: false,
         },
         describe:
-          "Media settings for microphone, camera, and video. showStatusOnDockIcon: overlay the user presence status on the app icon (the Dock on macOS, the tray icon elsewhere). macPerformanceMode: on macOS, force-enable native hardware/rendering optimizations (Metal ANGLE, GPU rasterization, hardware WebRTC codecs) at startup; defaults to true, set false to opt out without disabling the GPU entirely. preventDeviceSwitching: prevent automatic audio/video device switching by blocking device change notifications. documentPictureInPicture: replace Electron's non-functional Document Picture-in-Picture API so Teams can show its floating call controls (Call Monitor) in a small always-on-top window; defaults to true, set false to fall back to Electron's native (broken) API.",
+          "Media settings for microphone, camera, and video. showStatusOnDockIcon: overlay the user presence status on the app icon (the Dock on macOS, the tray icon elsewhere). macPerformanceMode: on macOS, force-enable native hardware/rendering optimizations (Metal ANGLE, GPU rasterization, hardware WebRTC codecs) at startup; defaults to true, set false to opt out without disabling the GPU entirely. preventDeviceSwitching: prevent automatic audio/video device switching by blocking device change notifications. documentPictureInPicture: replace Electron's non-functional Document Picture-in-Picture API so Teams can show its floating call controls (Call Monitor) in a small always-on-top window; defaults to true, set false to fall back to Electron's native (broken) API. meetingPopOutWindow (fork): when false (the default), hide the Document Picture-in-Picture API so Teams keeps the meeting's compact view inside the main window when you switch to Chat or Calendar; set true to let Teams move it to a separate window.",
         type: "object",
         fields: {
           "microphone.disableAutogain": {
@@ -1013,6 +1014,11 @@ module.exports = {
             type: "boolean",
             describe:
               "On macOS, force-enable native hardware/rendering optimizations (Metal ANGLE, GPU rasterization, hardware WebRTC codecs) at startup; set false to opt out without disabling the GPU entirely.",
+          },
+          "meetingPopOutWindow": {
+            type: "boolean",
+            describe:
+              "Fork: let Teams move a running meeting into a separate pop-out window when you switch to Chat or Calendar. When false (the default) the meeting stays inside the main window.",
           },
           // preventDeviceSwitching and documentPictureInPicture are documented
           // in the option's `describe` above; see the note in the

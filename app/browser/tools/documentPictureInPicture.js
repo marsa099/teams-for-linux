@@ -141,7 +141,28 @@ function watchMediaSessionAction(nav) {
   };
 }
 
+// Fork: Teams web only moves the meeting's compact view (Call Monitor) into a
+// separate window when `documentPictureInPicture` exists on the window; without
+// it, Teams keeps the compact view inside the main window, as in Firefox.
+function hideDocumentPictureInPicture(win) {
+  try {
+    Object.defineProperty(win, "documentPictureInPicture", {
+      value: undefined,
+      configurable: true,
+      enumerable: false,
+      writable: false,
+    });
+    console.info(`${LOG_PREFIX} Meeting pop-out window disabled (media.meetingPopOutWindow is false)`);
+  } catch (error) {
+    console.error(`${LOG_PREFIX} Failed to hide the API:`, error);
+  }
+}
+
 function init(config, win = globalThis) {
+  if (config?.media?.meetingPopOutWindow === false) {
+    hideDocumentPictureInPicture(win);
+    return;
+  }
   if (!config?.media?.documentPictureInPicture) {
     return;
   }
